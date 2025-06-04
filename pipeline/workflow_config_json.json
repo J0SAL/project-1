@@ -1,0 +1,446 @@
+{
+  "name": "credit-card-fraud-detection-pipeline",
+  "tags": {
+    "team": "data-engineering",
+    "project": "fraud-detection",
+    "environment": "production",
+    "cost-center": "analytics"
+  },
+  "timeout_seconds": 7200,
+  "max_concurrent_runs": 1,
+  "format": "MULTI_TASK",
+  "email_notifications": {
+    "on_start": ["data-engineering@company.com"],
+    "on_success": ["data-engineering@company.com", "fraud-team@company.com"],
+    "on_failure": ["data-engineering@company.com", "fraud-team@company.com", "sre-oncall@company.com"],
+    "no_alert_for_skipped_runs": false
+  },
+  "webhook_notifications": {
+    "on_start": [],
+    "on_success": [
+      {
+        "id": "success-webhook",
+        "url": "https://hooks.slack.com/services/YOUR/SUCCESS/WEBHOOK"
+      }
+    ],
+    "on_failure": [
+      {
+        "id": "failure-webhook",
+        "url": "https://hooks.slack.com/services/YOUR/FAILURE/WEBHOOK"
+      }
+    ]
+  },
+  "tasks": [
+    {
+      "task_key": "setup-and-config",
+      "description": "Initialize pipeline configuration and create required databases/tables",
+      "notebook_task": {
+        "notebook_path": "/Workspace/credit-card-pipeline/00_setup_and_config",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "environment": "production",
+          "batch_date": "{{start_date}}",
+          "pipeline_version": "v1.0"
+        }
+      },
+      "new_cluster": {
+        "spark_version": "13.3.x-scala2.12",
+        "node_type_id": "i3.xlarge",
+        "driver_node_type_id": "i3.xlarge",
+        "num_workers": 2,
+        "autoscale": {
+          "min_workers": 1,
+          "max_workers": 4
+        },
+        "auto_termination_minutes": 30,
+        "spark_conf": {
+          "spark.sql.streaming.metricsEnabled": "true",
+          "spark.sql.adaptive.enabled": "true",
+          "spark.serializer": "org.apache.spark.serializer.KryoSerializer"
+        },
+        "spark_env_vars": {
+          "ENVIRONMENT": "production",
+          "PIPELINE_VERSION": "v1.0"
+        },
+        "custom_tags": {
+          "task": "setup-config",
+          "pipeline": "credit-card-fraud"
+        }
+      },
+      "libraries": [
+        {
+          "pypi": {
+            "package": "great-expectations==0.17.23"
+          }
+        },
+        {
+          "pypi": {
+            "package": "delta-spark==2.4.0"
+          }
+        }
+      ],
+      "timeout_seconds": 600,
+      "max_retries": 2,
+      "retry_on_timeout": true
+    },
+    {
+      "task_key": "bronze-layer-processing",
+      "description": "Ingest raw data from Azure Blob Storage into Bronze layer",
+      "depends_on": [
+        {
+          "task_key": "setup-and-config"
+        }
+      ],
+      "notebook_task": {
+        "notebook_path": "/Workspace/credit-card-pipeline/01_bronze_layer",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "processing_mode": "batch",
+          "max_files": "1000",
+          "environment": "production"
+        }
+      },
+      "new_cluster": {
+        "spark_version": "13.3.x-scala2.12",
+        "node_type_id": "i3.xlarge",
+        "driver_node_type_id": "i3.xlarge",
+        "num_workers": 4,
+        "autoscale": {
+          "min_workers": 2,
+          "max_workers": 8
+        },
+        "auto_termination_minutes": 60,
+        "spark_conf": {
+          "spark.sql.streaming.metricsEnabled": "true",
+          "spark.sql.adaptive.enabled": "true",
+          "spark.sql.adaptive.coalescePartitions.enabled": "true",
+          "spark.serializer": "org.apache.spark.serializer.KryoSerializer",
+          "spark.sql.execution.arrow.pyspark.enabled": "true"
+        },
+        "custom_tags": {
+          "task": "bronze-layer",
+          "pipeline": "credit-card-fraud"
+        }
+      },
+      "libraries": [
+        {
+          "pypi": {
+            "package": "great-expectations==0.17.23"
+          }
+        },
+        {
+          "pypi": {
+            "package": "azure-storage-blob==12.19.0"
+          }
+        }
+      ],
+      "timeout_seconds": 1800,
+      "max_retries": 3,
+      "retry_on_timeout": true
+    },
+    {
+      "task_key": "data-quality-validation",
+      "description": "Validate data quality using Great Expectations",
+      "depends_on": [
+        {
+          "task_key": "bronze-layer-processing"
+        }
+      ],
+      "notebook_task": {
+        "notebook_path": "/Workspace/credit-card-pipeline/04_data_quality_validation",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "validation_level": "comprehensive",
+          "fail_on_error": "false",
+          "environment": "production"
+        }
+      },
+      "new_cluster": {
+        "spark_version": "13.3.x-scala2.12",
+        "node_type_id": "i3.large",
+        "driver_node_type_id": "i3.large",
+        "num_workers": 2,
+        "autoscale": {
+          "min_workers": 1,
+          "max_workers": 4
+        },
+        "auto_termination_minutes": 30,
+        "spark_conf": {
+          "spark.sql.adaptive.enabled": "true"
+        },
+        "custom_tags": {
+          "task": "data-quality",
+          "pipeline": "credit-card-fraud"
+        }
+      },
+      "libraries": [
+        {
+          "pypi": {
+            "package": "great-expectations==0.17.23"
+          }
+        }
+      ],
+      "timeout_seconds": 900,
+      "max_retries": 2
+    },
+    {
+      "task_key": "silver-layer-processing",
+      "description": "Clean and standardize data for Silver layer",
+      "depends_on": [
+        {
+          "task_key": "data-quality-validation"
+        }
+      ],
+      "notebook_task": {
+        "notebook_path": "/Workspace/credit-card-pipeline/02_silver_layer",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "processing_mode": "batch",
+          "environment": "production",
+          "data_quality_threshold": "0.8"
+        }
+      },
+      "new_cluster": {
+        "spark_version": "13.3.x-scala2.12",
+        "node_type_id": "i3.xlarge",
+        "driver_node_type_id": "i3.xlarge",
+        "num_workers": 6,
+        "autoscale": {
+          "min_workers": 4,
+          "max_workers": 10
+        },
+        "auto_termination_minutes": 60,
+        "spark_conf": {
+          "spark.sql.streaming.metricsEnabled": "true",
+          "spark.sql.adaptive.enabled": "true",
+          "spark.sql.adaptive.coalescePartitions.enabled": "true",
+          "spark.serializer": "org.apache.spark.serializer.KryoSerializer"
+        },
+        "custom_tags": {
+          "task": "silver-layer",
+          "pipeline": "credit-card-fraud"
+        }
+      },
+      "libraries": [
+        {
+          "pypi": {
+            "package": "great-expectations==0.17.23"
+          }
+        }
+      ],
+      "timeout_seconds": 2400,
+      "max_retries": 3,
+      "retry_on_timeout": true
+    },
+    {
+      "task_key": "gold-layer-processing",
+      "description": "Create aggregated analytics for Gold layer",
+      "depends_on": [
+        {
+          "task_key": "silver-layer-processing"
+        }
+      ],
+      "notebook_task": {
+        "notebook_path": "/Workspace/credit-card-pipeline/03_gold_layer",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "processing_mode": "batch",
+          "environment": "production",
+          "aggregation_window": "1 hour",
+          "lookback_hours": "24"
+        }
+      },
+      "new_cluster": {
+        "spark_version": "13.3.x-scala2.12",
+        "node_type_id": "i3.xlarge",
+        "driver_node_type_id": "i3.xlarge",
+        "num_workers": 4,
+        "autoscale": {
+          "min_workers": 2,
+          "max_workers": 8
+        },
+        "auto_termination_minutes": 60,
+        "spark_conf": {
+          "spark.sql.adaptive.enabled": "true",
+          "spark.sql.adaptive.coalescePartitions.enabled": "true",
+          "spark.serializer": "org.apache.spark.serializer.KryoSerializer"
+        },
+        "custom_tags": {
+          "task": "gold-layer",
+          "pipeline": "credit-card-fraud"
+        }
+      },
+      "timeout_seconds": 1800,
+      "max_retries": 3,
+      "retry_on_timeout": true
+    },
+    {
+      "task_key": "anomaly-detection",
+      "description": "Run anomaly detection and generate alerts",
+      "depends_on": [
+        {
+          "task_key": "gold-layer-processing"
+        }
+      ],
+      "notebook_task": {
+        "notebook_path": "/Workspace/credit-card-pipeline/05_anomaly_detection",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "alert_threshold": "0.6",
+          "model_retrain": "true",
+          "environment": "production"
+        }
+      },
+      "new_cluster": {
+        "spark_version": "13.3.x-scala2.12",
+        "node_type_id": "i3.xlarge",
+        "driver_node_type_id": "i3.xlarge",
+        "num_workers": 3,
+        "autoscale": {
+          "min_workers": 2,
+          "max_workers": 6
+        },
+        "auto_termination_minutes": 30,
+        "spark_conf": {
+          "spark.sql.adaptive.enabled": "true"
+        },
+        "custom_tags": {
+          "task": "anomaly-detection",
+          "pipeline": "credit-card-fraud"
+        }
+      },
+      "libraries": [
+        {
+          "pypi": {
+            "package": "scikit-learn==1.3.0"
+          }
+        },
+        {
+          "pypi": {
+            "package": "numpy==1.24.3"
+          }
+        },
+        {
+          "pypi": {
+            "package": "requests==2.31.0"
+          }
+        }
+      ],
+      "timeout_seconds": 1200,
+      "max_retries": 2
+    },
+    {
+      "task_key": "pipeline-monitoring-report",
+      "description": "Generate pipeline monitoring and health report",
+      "depends_on": [
+        {
+          "task_key": "anomaly-detection"
+        }
+      ],
+      "notebook_task": {
+        "notebook_path": "/Workspace/credit-card-pipeline/06_monitoring_report",
+        "source": "WORKSPACE",
+        "base_parameters": {
+          "report_type": "comprehensive",
+          "send_email": "true",
+          "environment": "production"
+        }
+      },
+      "new_cluster": {
+        "spark_version": "13.3.x-scala2.12",
+        "node_type_id": "i3.large",
+        "driver_node_type_id": "i3.large",
+        "num_workers": 1,
+        "auto_termination_minutes": 20,
+        "custom_tags": {
+          "task": "monitoring-report",
+          "pipeline": "credit-card-fraud"
+        }
+      },
+      "libraries": [
+        {
+          "pypi": {
+            "package": "requests==2.31.0"
+          }
+        },
+        {
+          "pypi": {
+            "package": "matplotlib==3.7.2"
+          }
+        }
+      ],
+      "timeout_seconds": 600,
+      "max_retries": 1
+    }
+  ],
+  "schedule": {
+    "quartz_cron_expression": "0 0 */4 * * ?",
+    "timezone_id": "UTC",
+    "pause_status": "UNPAUSED"
+  },
+  "access_control_list": [
+    {
+      "user_name": "data-engineering@company.com",
+      "permission_level": "CAN_MANAGE"
+    },
+    {
+      "group_name": "fraud-team",
+      "permission_level": "CAN_VIEW"
+    },
+    {
+      "group_name": "analytics-team",
+      "permission_level": "CAN_VIEW"
+    }
+  ],
+  "run_as": {
+    "user_name": "pipeline-service-account@company.com"
+  },
+  "git_source": {
+    "git_url": "https://github.com/company/credit-card-fraud-pipeline.git",
+    "git_provider": "gitHub",
+    "git_branch": "main"
+  },
+  "health": {
+    "rules": [
+      {
+        "metric": "RUN_DURATION_SECONDS",
+        "op": "GREATER_THAN",
+        "value": 10800
+      }
+    ]
+  },
+  "job_clusters": [
+    {
+      "job_cluster_key": "small-cluster",
+      "new_cluster": {
+        "spark_version": "13.3.x-scala2.12",
+        "node_type_id": "i3.large",
+        "driver_node_type_id": "i3.large",
+        "num_workers": 2,
+        "auto_termination_minutes": 30,
+        "spark_conf": {
+          "spark.sql.adaptive.enabled": "true"
+        }
+      }
+    },
+    {
+      "job_cluster_key": "medium-cluster",
+      "new_cluster": {
+        "spark_version": "13.3.x-scala2.12",
+        "node_type_id": "i3.xlarge",
+        "driver_node_type_id": "i3.xlarge",
+        "num_workers": 4,
+        "autoscale": {
+          "min_workers": 2,
+          "max_workers": 8
+        },
+        "auto_termination_minutes": 60,
+        "spark_conf": {
+          "spark.sql.streaming.metricsEnabled": "true",
+          "spark.sql.adaptive.enabled": "true",
+          "spark.sql.adaptive.coalescePartitions.enabled": "true"
+        }
+      }
+    }
+  ]
+}

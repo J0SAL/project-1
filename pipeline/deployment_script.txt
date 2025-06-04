@@ -1,0 +1,521 @@
+#!/bin/bash
+
+# Databricks Credit Card Fraud Detection Pipeline Deployment Script
+# This script sets up the complete pipeline infrastructure and workflow
+
+set -e  # Exit on any error
+
+# Configuration
+WORKSPACE_URL="https://your-workspace.cloud.databricks.com"
+ENVIRONMENT=${ENVIRONMENT:-"production"}
+PIPELINE_NAME="credit-card-fraud-detection-pipeline"
+WORKSPACE_PATH="/Workspace/credit-card-pipeline"
+
+# Colors for output
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+NC='\033[0m' # No Color
+
+# Logging functions
+log_info() {
+    echo -e "${BLUE}[INFO]${NC} $1"
+}
+
+log_success() {
+    echo -e "${GREEN}[SUCCESS]${NC} $1"
+}
+
+log_warning() {
+    echo -e "${YELLOW}[WARNING]${NC} $1"
+}
+
+log_error() {
+    echo -e "${RED}[ERROR]${NC} $1"
+}
+
+# Check prerequisites
+check_prerequisites() {
+    log_info "Checking prerequisites..."
+    
+    # Check if Databricks CLI is installed
+    if ! command -v databricks &> /dev/null; then
+        log_error "Databricks CLI is not installed. Please install it first:"
+        echo "pip install databricks-cli"
+        exit 1
+    fi
+    
+    # Check if jq is installed (for JSON processing)
+    if ! command -v jq &> /dev/null; then
+        log_warning "jq is not installed. Installing it for JSON processing..."
+        # Try to install jq based on OS
+        if [[ "$OSTYPE" == "darwin"* ]]; then
+            brew install jq
+        elif [[ "$OSTYPE" == "linux-gnu"* ]]; then
+            sudo apt-get update && sudo apt-get install -y jq
+        else
+            log_error "Please install jq manually for JSON processing"
+            exit 1
+        fi
+    fi
+    
+    # Check Databricks CLI authentication
+    if ! databricks workspace list &> /dev/null; then
+        log_error "Databricks CLI is not configured. Please run 'databricks configure --token'"
+        exit 1
+    fi
+    
+    log_success "All prerequisites checked"
+}
+
+# Create workspace directory structure
+create_workspace_structure() {
+    log_info "Creating workspace directory structure..."
+    
+    # Create main directory
+    databricks workspace mkdirs "$WORKSPACE_PATH" || log_warning "Directory may already exist"
+    
+    # Create subdirectories
+    databricks workspace mkdirs "$WORKSPACE_PATH/utils" || log_warning "Utils directory may already exist"
+    databricks workspace mkdirs "$WORKSPACE_PATH/tests" || log_warning "Tests directory may already exist"
+    databricks workspace mkdirs "$WORKSPACE_PATH/config" || log_warning "Config directory may already exist"
+    
+    log_success "Workspace structure created"
+}
+
+# Upload notebooks
+upload_notebooks() {
+    log_info "Uploading notebooks to workspace..."
+    
+    # Check if notebook files exist locally
+    local notebooks=(
+        "00_setup_and_config.py"
+        "01_bronze_layer.py"
+        "02_silver_layer.py"
+        "03_gold_layer.py"
+        "04_data_quality_validation.py"
+        "05_anomaly_detection.py"
+        "06_monitoring_report.py"
+    )
+    
+    for notebook in "${notebooks[@]}"; do
+        if [[ -f "notebooks/$notebook" ]]; then
+            databricks workspace import "notebooks/$notebook" "$WORKSPACE_PATH/$notebook" --format PYTHON --overwrite
+            log_success "Uploaded $notebook"
+        else
+            log_warning "Notebook $notebook not found locally. You'll need to create it manually."
+        fi
+    done
+    
+    # Upload utility files
+    if [[ -d "notebooks/utils" ]]; then
+        databricks workspace import_dir "notebooks/utils" "$WORKSPACE_PATH/utils" --overwrite
+        log_success "Uploaded utility files"
+    fi
+}
+
+# Create secret scope
+create_secret_scope() {
+    log_info "Creating secret scope for pipeline..."
+    
+    # Create scope (will fail if already exists, which is ok)
+    databricks secrets create-scope --scope "$PIPELINE_NAME" || log_warning "Secret scope may already exist"
+    
+    # Prompt for secrets
+    echo "Please enter the following secrets (press Enter to skip):"
+    
+    read -p "Azure Storage Account Name: " azure_storage_account
+    if [[ -n "$azure_storage_account" ]]; then
+        echo "$azure_storage_account" | databricks secrets put --scope "$PIPELINE_NAME" --key "azure-storage-account"
+    fi
+    
+    read -s -p "Azure Storage Account Key: " azure_storage_key
+    echo
+    if [[ -n "$azure_storage_key" ]]; then
+        echo "$azure_storage_key" | databricks secrets put --scope "$PIPELINE_NAME" --key "azure-storage-key"
+    fi
+    
+    read -p "Alert Webhook URL: " webhook_url
+    if [[ -n "$webhook_url" ]]; then
+        echo "$webhook_url" | databricks secrets put --scope "$PIPELINE_NAME" --key "alert-webhook-url"
+    fi
+    
+    log_success "Secret scope configured"
+}
+
+# Create mount points
+create_mount_points() {
+    log_info "Creating mount points for data storage..."
+    
+    # Create a temporary notebook to set up mount points
+    cat > /tmp/setup_mounts.py << 'EOF'
+# Databricks notebook source
+# MAGIC %python
+
+# Setup mount points for the pipeline
+import os
+
+# Configuration
+storage_account = dbutils.secrets.get(scope="credit-card-fraud-detection-pipeline", key="azure-storage-account")
+storage_key = dbutils.secrets.get(scope="credit-card-fraud-detection-pipeline", key="azure-storage-key")
+
+# Mount configurations
+mounts = [
+    {
+        "mount_point": "/mnt/azure-blob",
+        "source": f"abfss://raw-data@{storage_account}.dfs.core.windows.net/",
+        "extra_configs": {f"fs.azure.account.key.{storage_account}.dfs.core.windows.net": storage_key}
+    },
+    {
+        "mount_point": "/mnt/production/datalake",
+        "source": f"abfss://processed-data@{storage_account}.dfs.core.windows.net/",
+        "extra_configs": {f"fs.azure.account.key.{storage_account}.dfs.core.windows.net": storage_key}
+    }
+]
+
+for mount_config in mounts:
+    try:
+        # Check if already mounted
+        if any(mount.mountPoint == mount_config["mount_point"] for mount in dbutils.fs.mounts()):
+            print(f"Mount point {mount_config['mount_point']} already exists")
+            continue
+            
+        # Create mount
+        dbutils.fs.mount(
+            source=mount_config["source"],
+            mount_point=mount_config["mount_point"],
+            extra_configs=mount_config["extra_configs"]
+        )
+        print(f"Successfully mounted {mount_config['mount_point']}")
+        
+    except Exception as e:
+        print(f"Failed to mount {mount_config['mount_point']}: {str(e)}")
+
+print("Mount setup completed")
+EOF
+
+    # Upload and run the mount setup notebook
+    databricks workspace import /tmp/setup_mounts.py "$WORKSPACE_PATH/setup_mounts" --format PYTHON --overwrite
+    
+    log_warning "Mount points notebook uploaded. Please run it manually to set up storage mounts."
+    rm /tmp/setup_mounts.py
+}
+
+# Create or update job
+create_job() {
+    log_info "Creating Databricks job..."
+    
+    # Check if workflow-config.json exists
+    if [[ ! -f "workflow-config.json" ]]; then
+        log_error "workflow-config.json not found. Please ensure it's in the current directory."
+        exit 1
+    fi
+    
+    # Update the notebook paths in the config to match our workspace
+    jq --arg workspace_path "$WORKSPACE_PATH" '
+        .tasks[] |= (
+            if .notebook_task then
+                .notebook_task.notebook_path = ($workspace_path + "/" + (.notebook_task.notebook_path | split("/")[-1]))
+            else . end
+        )
+    ' workflow-config.json > /tmp/updated-workflow-config.json
+    
+    # Check if job already exists
+    existing_job=$(databricks jobs list --output json | jq -r ".jobs[] | select(.settings.name == \"$PIPELINE_NAME\") | .job_id" || echo "")
+    
+    if [[ -n "$existing_job" ]]; then
+        log_info "Updating existing job (ID: $existing_job)..."
+        databricks jobs reset --job-id "$existing_job" --json-file /tmp/updated-workflow-config.json
+        JOB_ID="$existing_job"
+    else
+        log_info "Creating new job..."
+        JOB_ID=$(databricks jobs create --json-file /tmp/updated-workflow-config.json | jq -r '.job_id')
+    fi
+    
+    rm /tmp/updated-workflow-config.json
+    
+    log_success "Job created/updated with ID: $JOB_ID"
+    echo "Job URL: $WORKSPACE_URL/#job/$JOB_ID"
+}
+
+# Validate deployment
+validate_deployment() {
+    log_info "Validating deployment..."
+    
+    # Check if notebooks exist in workspace
+    local notebooks=(
+        "00_setup_and_config"
+        "01_bronze_layer"
+        "02_silver_layer" 
+        "03_gold_layer"
+        "04_data_quality_validation"
+        "05_anomaly_detection"
+    )
+    
+    for notebook in "${notebooks[@]}"; do
+        if databricks workspace export "$WORKSPACE_PATH/$notebook" --format PYTHON > /dev/null 2>&1; then
+            log_success "✓ $notebook exists in workspace"
+        else
+            log_error "✗ $notebook missing in workspace"
+        fi
+    done
+    
+    # Check if job exists
+    if databricks jobs get --job-id "$JOB_ID" > /dev/null 2>&1; then
+        log_success "✓ Job exists and is accessible"
+    else
+        log_error "✗ Job not found or not accessible"
+    fi
+    
+    # Check secret scope
+    if databricks secrets list-scopes | grep -q "$PIPELINE_NAME"; then
+        log_success "✓ Secret scope exists"
+    else
+        log_warning "⚠ Secret scope not found"
+    fi
+}
+
+# Run a test execution
+run_test() {
+    log_info "Running test execution..."
+    
+    read -p "Do you want to run a test execution of the pipeline? (y/N): " run_test_confirm
+    if [[ "$run_test_confirm" =~ ^[Yy]$ ]]; then
+        log_info "Starting test run..."
+        RUN_ID=$(databricks jobs run-now --job-id "$JOB_ID" | jq -r '.run_id')
+        log_info "Test run started with ID: $RUN_ID"
+        log_info "Monitor the run at: $WORKSPACE_URL/#job/$JOB_ID/run/$RUN_ID"
+        
+        # Wait for a moment then check status
+        sleep 10
+        RUN_STATUS=$(databricks runs get --run-id "$RUN_ID" | jq -r '.state.life_cycle_state')
+        log_info "Current run status: $RUN_STATUS"
+    fi
+}
+
+# Setup monitoring
+setup_monitoring() {
+    log_info "Setting up monitoring and alerting..."
+    
+    # Create monitoring notebook
+    cat > /tmp/pipeline_monitoring.py << 'EOF'
+# Databricks notebook source
+# MAGIC %md
+# MAGIC # Pipeline Monitoring Dashboard
+# MAGIC 
+# MAGIC This notebook provides monitoring capabilities for the credit card fraud detection pipeline.
+
+# COMMAND ----------
+
+# MAGIC %python
+import json
+from datetime import datetime, timedelta
+
+# Configuration
+DATABASE = "credit_card_fraud_production"
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- Pipeline Health Dashboard
+# MAGIC SELECT 
+# MAGIC   task_name,
+# MAGIC   COUNT(*) as executions,
+# MAGIC   AVG(processing_time_seconds) as avg_processing_time,
+# MAGIC   AVG(data_quality_score) as avg_quality_score,
+# MAGIC   SUM(CASE WHEN status = 'success' THEN 1 ELSE 0 END) as successful_runs,
+# MAGIC   MAX(timestamp) as last_execution
+# MAGIC FROM credit_card_fraud_production.pipeline_metrics
+# MAGIC WHERE timestamp >= current_timestamp() - INTERVAL 24 HOURS
+# MAGIC GROUP BY task_name
+# MAGIC ORDER BY task_name
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- Recent Errors
+# MAGIC SELECT 
+# MAGIC   task_name,
+# MAGIC   error_message,
+# MAGIC   error_timestamp
+# MAGIC FROM credit_card_fraud_production.pipeline_errors
+# MAGIC WHERE error_timestamp >= current_timestamp() - INTERVAL 24 HOURS
+# MAGIC ORDER BY error_timestamp DESC
+# MAGIC LIMIT 10
+
+# COMMAND ----------
+
+# MAGIC %sql
+# MAGIC -- Fraud Detection Summary
+# MAGIC SELECT 
+# MAGIC   risk_category,
+# MAGIC   COUNT(*) as pattern_count,
+# MAGIC   AVG(risk_score) as avg_risk_score
+# MAGIC FROM credit_card_fraud_production.gold_transaction_patterns
+# MAGIC WHERE analysis_timestamp >= current_timestamp() - INTERVAL 24 HOURS
+# MAGIC GROUP BY risk_category
+# MAGIC ORDER BY avg_risk_score DESC
+EOF
+
+    databricks workspace import /tmp/pipeline_monitoring.py "$WORKSPACE_PATH/pipeline_monitoring" --format PYTHON --overwrite
+    rm /tmp/pipeline_monitoring.py
+    
+    log_success "Monitoring dashboard created at $WORKSPACE_PATH/pipeline_monitoring"
+}
+
+# Generate deployment report
+generate_report() {
+    log_info "Generating deployment report..."
+    
+    cat > deployment_report.md << EOF
+# Credit Card Fraud Detection Pipeline - Deployment Report
+
+**Deployment Date:** $(date)
+**Environment:** $ENVIRONMENT
+**Pipeline Name:** $PIPELINE_NAME
+
+## Deployment Summary
+
+✅ **Successfully Deployed Components:**
+- Workspace directory structure: $WORKSPACE_PATH
+- Pipeline notebooks (6 tasks)
+- Databricks workflow job (ID: $JOB_ID)
+- Secret scope: $PIPELINE_NAME
+- Monitoring dashboard
+
+## Job Configuration
+
+**Job ID:** $JOB_ID
+**Job URL:** $WORKSPACE_URL/#job/$JOB_ID
+**Schedule:** Every 4 hours (0 0 */4 * * ?)
+
+## Tasks Overview
+
+1. **setup-and-config** - Initialize pipeline configuration
+2. **bronze-layer-processing** - Raw data ingestion from Azure Blob
+3. **data-quality-validation** - Great Expectations validation
+4. **silver-layer-processing** - Data cleaning and standardization  
+5. **gold-layer-processing** - Aggregated analytics creation
+6. **anomaly-detection** - Fraud pattern detection and alerting
+
+## Next Steps
+
+1. **Configure Storage Mounts:**
+   - Run the mount setup notebook: $WORKSPACE_PATH/setup_mounts
+   - Ensure Azure storage credentials are correct
+
+2. **Test the Pipeline:**
+   - Run a manual test execution
+   - Verify data flows through all layers
+   - Check data quality metrics
+
+3. **Set Up Monitoring:**
+   - Access monitoring dashboard: $WORKSPACE_PATH/pipeline_monitoring
+   - Configure alert webhooks in secret scope
+   - Set up email notifications
+
+4. **Production Readiness:**
+   - Review and adjust cluster configurations for production workload
+   - Set up proper IAM roles and permissions
+   - Configure backup and disaster recovery
+
+## Support Contacts
+
+- **Data Engineering Team:** data-engineering@company.com
+- **Fraud Team:** fraud-team@company.com
+- **On-Call Support:** sre-oncall@company.com
+
+## Documentation
+
+- Pipeline architecture documentation: [Link to docs]
+- Troubleshooting guide: [Link to guide]
+- API documentation: [Link to API docs]
+
+---
+Generated by deployment script v1.0
+EOF
+
+    log_success "Deployment report generated: deployment_report.md"
+}
+
+# Main deployment function
+main() {
+    echo "========================================"
+    echo "Credit Card Fraud Detection Pipeline"
+    echo "Databricks Deployment Script"
+    echo "========================================"
+    echo
+    
+    log_info "Starting deployment for environment: $ENVIRONMENT"
+    
+    # Run deployment steps
+    check_prerequisites
+    create_workspace_structure
+    upload_notebooks
+    create_secret_scope
+    create_mount_points
+    create_job
+    validate_deployment
+    setup_monitoring
+    generate_report
+    
+    echo
+    log_success "🎉 Deployment completed successfully!"
+    echo
+    echo "Next steps:"
+    echo "1. Configure storage mounts by running: $WORKSPACE_PATH/setup_mounts"
+    echo "2. Test the pipeline: databricks jobs run-now --job-id $JOB_ID"
+    echo "3. Monitor execution: $WORKSPACE_URL/#job/$JOB_ID"
+    echo "4. Review deployment report: deployment_report.md"
+    echo
+    
+    run_test
+}
+
+# Script usage
+usage() {
+    echo "Usage: $0 [OPTIONS]"
+    echo
+    echo "Options:"
+    echo "  -e, --environment ENV    Deployment environment (default: production)"
+    echo "  -w, --workspace-url URL  Databricks workspace URL"
+    echo "  -h, --help              Show this help message"
+    echo
+    echo "Environment variables:"
+    echo "  ENVIRONMENT             Deployment environment"
+    echo "  DATABRICKS_HOST         Databricks workspace URL"
+    echo "  DATABRICKS_TOKEN        Databricks access token"
+    echo
+    echo "Example:"
+    echo "  $0 --environment staging --workspace-url https://staging.cloud.databricks.com"
+}
+
+# Parse command line arguments
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -e|--environment)
+            ENVIRONMENT="$2"
+            shift 2
+            ;;
+        -w|--workspace-url)
+            WORKSPACE_URL="$2"
+            shift 2
+            ;;
+        -h|--help)
+            usage
+            exit 0
+            ;;
+        *)
+            log_error "Unknown option: $1"
+            usage
+            exit 1
+            ;;
+    esac
+done
+
+# Trap to handle script interruption
+trap 'log_error "Deployment interrupted"; exit 1' INT TERM
+
+# Run main function
+main "$@"
